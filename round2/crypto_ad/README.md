@@ -21,3 +21,18 @@ ncat 10.90.0.12 9011
 ```
 
 Giao tiếp bằng JSON Lines: gửi một đối tượng JSON trên mỗi dòng và đọc phản hồi JSON tương ứng. Có thể dùng `nc` thay cho `ncat` nếu máy đã cài Netcat.
+
+
+## Defense changes
+
+The challenge handlers to inspect and edit are under /opt/meko-crypto/challenges/.
+After changing a handler, restart its service so it imports the new source:
+
+    sudo systemctl restart meko-crypto@curveball.service
+    sudo systemctl restart meko-crypto@padding_oracle.service
+    sudo systemctl restart meko-crypto@ecdsa_nonce.service
+
+The protected service.py and protocol.py runtime modules live outside /opt.
+The /opt/meko-crypto top level contains only challenges/ and an empty
+__pycache__/; old root-level files and backups are archived in a root-only
+directory under /usr/local/lib/meko-crypto/legacy.

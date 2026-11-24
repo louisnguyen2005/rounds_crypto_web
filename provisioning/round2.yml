@@ -4,6 +4,7 @@
   become: true
   vars: &crypto_ad_vars
     crypto_ad_source: '{{ playbook_dir }}/../round2/crypto_ad'
+    crypto_ad_core_dir: /usr/local/lib/meko-crypto
     crypto_ad_services:
       curveball: 9011
       padding_oracle: 9012
@@ -16,18 +17,38 @@
         update_cache: true
         cache_valid_time: 3600
 
+    - name: Create the restricted Crypto AD service account
+      ansible.builtin.user:
+        name: meko-crypto
+        system: true
+        shell: /usr/sbin/nologin
+        home: /nonexistent
+        create_home: false
+
     - name: Create directories for Crypto AD
       ansible.builtin.file:
         path: '{{ item.path }}'
         owner: '{{ item.owner }}'
-        group: users
+        group: '{{ item.group }}'
         mode: '{{ item.mode }}'
         state: directory
       loop:
-        - {path: /opt/meko-crypto, owner: root, mode: '0775'}
-        - {path: /etc/meko-crypto, owner: root, mode: '0750'}
-        - {path: /var/lib/meko-crypto, owner: '{{ inventory_hostname }}', mode: '0750'}
-        - {path: '/home/{{ inventory_hostname }}/crypto-lab', owner: '{{ inventory_hostname }}', mode: '0750'}
+        - {path: /opt/meko-crypto, owner: root, group: root, mode: '0755'}
+        - {path: /opt/meko-crypto/challenges, owner: root, group: users, mode: '0775'}
+        - {path: '{{ crypto_ad_core_dir }}', owner: root, group: meko-crypto, mode: '0750'}
+        - {path: '{{ crypto_ad_core_dir }}/legacy', owner: root, group: root, mode: '0700'}
+        - {path: /etc/meko-crypto, owner: root, group: meko-crypto, mode: '0750'}
+        - {path: /var/lib/meko-crypto, owner: meko-crypto, group: meko-crypto, mode: '0700'}
+        - {path: '/home/{{ inventory_hostname }}/crypto-lab', owner: '{{ inventory_hostname }}', group: users, mode: '0750'}
+      notify: Restart Crypto AD services
+
+    - name: Normalize ownership of existing Crypto AD data files
+      ansible.builtin.file:
+        path: /var/lib/meko-crypto
+        owner: meko-crypto
+        group: meko-crypto
+        mode: '0700'
+        recurse: true
 
     - name: Check whether the VM already has a Crypto AD configuration
       ansible.builtin.stat:
@@ -38,7 +59,7 @@
       ansible.builtin.copy:
         dest: /etc/meko-crypto/service.json
         owner: root
-        group: users
+        group: meko-crypto
         mode: '0640'
         force: false
         content: >-
@@ -48,21 +69,82 @@
       when: not crypto_ad_config.stat.exists
       no_log: true
 
+    - name: Enforce private service configuration permissions
+      ansible.builtin.file:
+        path: /etc/meko-crypto/service.json
+        owner: root
+        group: meko-crypto
+        mode: '0640'
+        state: file
+
     - name: Read the service config to use its token on the checker VM
       ansible.builtin.slurp:
         src: /etc/meko-crypto/service.json
       register: crypto_ad_service_config
       no_log: true
 
-    - name: Install the challenge source
+    - name: Check for the existing visible Python cache
+      ansible.builtin.stat:
+        path: /opt/meko-crypto/__pycache__
+        follow: false
+      register: crypto_ad_visible_pycache
+
+    - name: Move the old Python cache outside the team-visible runtime
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/mv
+          - --backup=numbered
+          - --
+          - /opt/meko-crypto/__pycache__
+          - '{{ crypto_ad_core_dir }}/legacy/'
+      when: crypto_ad_visible_pycache.stat.exists
+
+    - name: Find old root-level runtime files and backups
+      ansible.builtin.find:
+        paths: /opt/meko-crypto
+        file_type: any
+        hidden: true
+        recurse: false
+      register: crypto_ad_root_entries
+
+    - name: Move old root-level runtime files and backups outside /opt
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/mv
+          - --backup=numbered
+          - --
+          - '{{ item.path }}'
+          - '{{ crypto_ad_core_dir }}/legacy/'
+      loop: '{{ crypto_ad_root_entries.files }}'
+      loop_control:
+        label: '{{ item.path }}'
+      when: (item.path | basename) not in ['challenges', '__pycache__']
+
+    - name: Make archived legacy files root-owned
+      ansible.builtin.file:
+        path: '{{ crypto_ad_core_dir }}/legacy'
+        owner: root
+        group: root
+        recurse: true
+        state: directory
+
+    - name: Install protected Crypto AD runtime modules
       ansible.builtin.copy:
         src: '{{ crypto_ad_source }}/{{ item }}'
-        dest: '/opt/meko-crypto/{{ item }}'
+        dest: '{{ crypto_ad_core_dir }}/{{ item }}'
         owner: root
-        group: users
-        mode: '0664'
+        group: meko-crypto
+        mode: '0640'
       loop: [service.py, protocol.py]
       notify: Restart Crypto AD services
+
+    - name: Leave an empty visible Python cache directory
+      ansible.builtin.file:
+        path: /opt/meko-crypto/__pycache__
+        owner: root
+        group: root
+        mode: '0755'
+        state: directory
 
     - name: Install the challenge modules
       ansible.builtin.copy:
@@ -79,6 +161,11 @@
         path: '/opt/meko-crypto/challenges/{{ item }}/README.md'
         state: absent
       loop: '{{ crypto_ad_services.keys() | list }}'
+
+    - name: Remove the accidentally nested duplicate challenge tree
+      ansible.builtin.file:
+        path: /opt/meko-crypto/challenges/challenges
+        state: absent
 
     - name: Remove Python cache artifacts from team runtime
       ansible.builtin.file:
